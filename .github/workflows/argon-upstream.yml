@@ -7,16 +7,17 @@ on:
 
 permissions:
   contents: read
-  issues: write
 
 jobs:
-  check:
+  detect:
     if: github.repository == 'brumm/helium-macos'
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
+    outputs:
+      new: ${{ steps.upstream.outputs.new }}
+      title: ${{ steps.upstream.outputs.title }}
     steps:
     - uses: actions/checkout@v4
       with:
-        submodules: true
         fetch-depth: 0
         persist-credentials: false
     - name: Look for a new release
@@ -30,12 +31,27 @@ jobs:
           echo "new=true" >> "$GITHUB_OUTPUT"
           echo "title=New Helium release: $(git log -1 --format=%s upstream/main)" >> "$GITHUB_OUTPUT"
         fi
-    - name: Merge it
+
+  verify:
+    needs: detect
+    if: needs.detect.outputs.new == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 120
+    outputs:
+      merge: ${{ steps.merge.outcome }}
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: true
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Merge the release
       id: merge
-      if: steps.upstream.outputs.new == 'true'
       run: |
         git config --global user.name ci
         git config --global user.email ci@localhost
+        git remote add upstream https://github.com/imputnet/helium-macos.git
+        git fetch -q upstream main
         target=$(git ls-tree upstream/main helium-chromium | awk '{print $3}')
         git -C helium-chromium fetch -q https://github.com/imputnet/helium.git main
         git -C helium-chromium merge --no-edit -q "$target"
@@ -44,11 +60,9 @@ jobs:
           test -z "$(git diff --name-only --diff-filter=U)"
         fi
     - uses: actions/setup-python@v6
-      if: steps.merge.outcome == 'success'
       with:
         python-version: '3.14'
     - name: Prepare check environment
-      if: steps.merge.outcome == 'success'
       run: |
         cp -a .github/scripts/. .
         sudo mdutil -a -i off
@@ -58,24 +72,31 @@ jobs:
         brew install llvm@20 --overwrite
         brew link llvm@20 --force
     - name: Apply patches
-      id: patches
-      if: steps.merge.outcome == 'success'
       run: ./sanity-check.sh sanity
+
+  report:
+    needs: [detect, verify]
+    if: always() && needs.detect.outputs.new == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
     - name: Open an issue
-      if: always() && steps.upstream.outputs.new == 'true'
       env:
         GH_TOKEN: ${{ github.token }}
-        TITLE: ${{ steps.upstream.outputs.title }}
-        MERGE: ${{ steps.merge.outcome }}
-        PATCHES: ${{ steps.patches.outcome }}
+        TITLE: ${{ needs.detect.outputs.title }}
+        RESULT: ${{ needs.verify.result }}
+        MERGE: ${{ needs.verify.outputs.merge }}
         RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       run: |
-        if [ "$MERGE" = success ] && [ "$PATCHES" = success ]; then
+        if [ "$RESULT" = success ]; then
           status="Merges cleanly and all patches apply. Run \`devutils/argon_update.sh\` to build and install it."
-        elif [ "$MERGE" != success ]; then
+        elif [ "$MERGE" = failure ]; then
           status="Merging it into main conflicts and needs fixing by hand."
-        else
+        elif [ "$MERGE" = success ]; then
           status="It merges, but some patches no longer apply and need fixing."
+        else
+          status="The check couldn't run (often no free macOS runner). \`devutils/argon_update.sh\` will tell you if anything needs fixing."
         fi
         existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "in:title \"$TITLE\"" --json title --jq ".[] | select(.title == \"$TITLE\") | .title")
         if [ -z "$existing" ]; then
